@@ -6,9 +6,11 @@ directories:
   buildResources: build
 files:
   - dist/**/*
-  - dist-electron/**/*
+  - dist-electron/main.js
+  - dist-electron/preload.js
   - package.json
 asar: true
+afterPack: scripts/installer-files.cjs
 # 托盘图标不参与 asar 打包，必须显式释放到 resources/build 下
 extraResources:
   - from: build
@@ -34,7 +36,7 @@ nsis:
   shortcutName: FLiNG Vault
   # 卸载时清理用户数据（设置、库记录、已下载的修改器、日志）
   deleteAppDataOnUninstall: true
-  # 卸载前结束运行中的实例，避免安装目录因文件占用而残留
+  # 覆盖升级仅运行新包内支持 --updated 的卸载程序，避免旧版清空用户库
   include: build/installer.nsh
 portable:
   artifactName: ${productName}-${version}-portable.${ext}

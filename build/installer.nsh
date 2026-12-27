@@ -1,38 +1,102 @@
-; 卸载清理脚本（由 electron-builder 的 nsis.include 引入）
-;
-; 目标：卸载后不留下任何目录/文件
-;   1. 先结束仍在托盘/后台运行的实例，否则 exe 被占用，安装目录删不掉；
-;   2. 删除用户数据目录（设置、库记录、已下载的修改器、日志）；
-;   3. 安装目录交给一个延迟启动的批处理：
-;      卸载程序运行时自身就在 $INSTDIR 里，直接 RMDir 会留下空目录，
-;      因此等它退出后再删，并带重试，避免文件句柄未释放。
+; 1.0.1 的卸载程序不识别 --updated，还会启动延迟删除安装目录的批处理。
+; 在 electron-builder 的默认安装段之前，用本次包内的卸载程序处理旧安装。
+; 数据始终留在原位，不搬移或覆盖用户库。出现异常时不得回退到旧卸载程序。
+!macro migrateVault ROOT MODE
+  ReadRegStr $R0 ${ROOT} "${UNINSTALL_REGISTRY_KEY}" UninstallString
+  ${If} $R0 != ""
+    ReadRegStr $R1 ${ROOT} "${INSTALL_REGISTRY_KEY}" InstallLocation
+    ${If} $R1 == ""
+    ${OrIfNot} ${FileExists} "$R1\${APP_EXECUTABLE_FILENAME}"
+    ${OrIfNot} ${FileExists} "$R1\resources\app.asar"
+      SetErrorLevel 2
+      Abort "旧版安装路径不完整。未调用旧卸载程序，请先备份并检查旧版目录。"
+    ${EndIf}
+
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\vault-upgrade.exe" "${UNINSTALLER_OUT_FILE}"
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\vault-upgrade.exe" /S /${MODE} --updated /KEEP_APP_DATA _?=$R1' $R2
+    ${If} ${Errors}
+    ${OrIf} $R2 != 0
+      SetErrorLevel 2
+      Abort "未能更新旧版本。请退出程序并检查安装目录权限后重试。"
+    ${EndIf}
+    ReadRegStr $R0 ${ROOT} "${UNINSTALL_REGISTRY_KEY}" UninstallString
+    ${If} $R0 != ""
+      SetErrorLevel 2
+      Abort "旧版卸载记录仍存在。为保护数据，已中止安装。"
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+!macroend
+
+!macro customHeader
+  !ifndef BUILD_UNINSTALLER
+    Section "-ProtectVault"
+      ; 与模板的 SHELL_CONTEXT 和 all-users 的附加 HKCU 检查保持一致。
+      ${If} $installMode == "all"
+        !insertmacro migrateVault HKLM allusers
+      ${EndIf}
+      !insertmacro migrateVault HKCU currentuser
+    SectionEnd
+  !endif
+!macroend
 
 !macro customUnInstall
-  nsExec::Exec 'taskkill /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
-  Pop $0
-  Sleep 700
+  ; 默认模板已按 --updated 保护 Roaming 数据。主动卸载才清理额外的本机缓存。
+  ${IfNot} ${isUpdated}
+    SetShellVarContext current
+    RMDir /r "$LOCALAPPDATA\${PRODUCT_NAME}"
+  ${EndIf}
+  ; 释放当前工作目录后只尝试删除空目录，不启动任何延迟删除任务。
+  SetOutPath "$TEMP"
+  RMDir "$INSTDIR"
+!macroend
 
-  ; deleteAppDataOnUninstall 已覆盖 %APPDATA%，这里再补一次，兼容改过数据目录的机器
-  RMDir /r "$APPDATA\${PRODUCT_NAME}"
-  RMDir /r "$LOCALAPPDATA\${PRODUCT_NAME}"
+; 默认模板会递归清空安装目录。按包内清单同卷暂存，可还原被占用之前移走的文件。
+!ifdef BUILD_UNINSTALLER
+  !include "${PROJECT_DIR}\dist-electron\installer-files.nsh"
+!endif
 
-  ; 写一个自删除的清理脚本到 %TEMP%，分离启动后立即返回，不阻塞卸载流程
-  StrCpy $0 "$TEMP\flingvault-cleanup.bat"
-  FileOpen $9 "$0" w
-  FileWrite $9 "@echo off$\r$\n"
-  FileWrite $9 "setlocal$\r$\n"
-  FileWrite $9 "cd /d $\"%TEMP%$\"$\r$\n"
-  FileWrite $9 "timeout /t 2 /nobreak >nul$\r$\n"
-  FileWrite $9 "set n=0$\r$\n"
-  FileWrite $9 ":retry$\r$\n"
-  FileWrite $9 "rmdir /s /q $\"$INSTDIR$\" 2>nul$\r$\n"
-  FileWrite $9 "if not exist $\"$INSTDIR$\" goto done$\r$\n"
-  FileWrite $9 "set /a n+=1$\r$\n"
-  FileWrite $9 "if %n% geq 12 goto done$\r$\n"
-  FileWrite $9 "timeout /t 1 /nobreak >nul$\r$\n"
-  FileWrite $9 "goto retry$\r$\n"
-  FileWrite $9 ":done$\r$\n"
-  FileWrite $9 "del /f /q $\"%~f0$\" 2>nul$\r$\n"
-  FileClose $9
-  Exec 'cmd.exe /c start "" /min "$0"'
+!macro vaultStage FILE ID
+  ${If} ${FileExists} "$INSTDIR\${FILE}"
+    ClearErrors
+    Rename "$INSTDIR\${FILE}" "$R9\${ID}"
+    IfErrors vaultRollback
+  ${EndIf}
+!macroend
+
+!macro vaultRestore FILE ID
+  ${If} ${FileExists} "$R9\${ID}"
+    Rename "$R9\${ID}" "$INSTDIR\${FILE}"
+  ${EndIf}
+!macroend
+
+!macro vaultDiscard FILE ID
+  Delete "$R9\${ID}"
+!macroend
+
+!macro customRemoveFiles
+  SetOutPath "$TEMP"
+  ClearErrors
+  GetTempFileName $R9 "$INSTDIR"
+  IfErrors vaultStop
+  Delete "$R9"
+  CreateDirectory "$R9"
+  IfErrors vaultStop
+  !insertmacro vaultFiles vaultStage
+  !insertmacro vaultFiles vaultDiscard
+  RMDir "$R9"
+  !insertmacro vaultFolders
+  RMDir "$INSTDIR"
+  ClearErrors
+  Goto vaultComplete
+
+  vaultRollback:
+    !insertmacro vaultFiles vaultRestore
+    RMDir "$R9"
+  vaultStop:
+    SetErrorLevel 2
+    Abort "应用文件被占用或目录无法写入。请关闭程序并检查权限。"
+  vaultComplete:
 !macroend
