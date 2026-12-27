@@ -136,20 +136,27 @@ export interface DownloadInfo {
   fileSizeBytes: number;
 }
 
+/** 下载插件曾多次调整锚点属性顺序，只在同一附件行内配对元数据。 */
 export function parseDownloadInfo(html: string): DownloadInfo | null {
-  const anchor = html.match(
-    /href="(https:\/\/flingtrainer\.com\/downloads\/[^"]+)"[^>]*title="([^"]*)"[^>]*class="attachment-link"/i,
-  );
-  if (!anchor) return null;
-  const date = html.match(/<td class="attachment-date">\s*([^<]+?)\s*<\/td>/i)?.[1]?.trim() ?? '';
-  const size = html.match(/<td class="attachment-size">\s*([^<]+?)\s*<\/td>/i)?.[1]?.trim() ?? '';
-  return {
-    token: anchor[1],
-    fileName: decodeEntities(anchor[2]),
-    fileDate: date,
-    fileSize: size,
-    fileSizeBytes: parseSize(size),
-  };
+  const rows = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) ?? [html];
+  for (const row of rows) {
+    for (const [tag] of row.matchAll(/<a\b[^>]*>/gi)) {
+      const attrs = new Map<string, string>();
+      for (const [, name, , value] of tag.matchAll(/\s([\w-]+)\s*=\s*(["'])(.*?)\2/gs)) {
+        attrs.set(name.toLowerCase(), decodeEntities(value));
+      }
+      if (!attrs.get('class')?.split(/\s+/).includes('attachment-link')) continue;
+      const fileName = attrs.get('title')?.trim();
+      const href = attrs.get('href');
+      if (!fileName || !href || !URL.canParse(href, SITE_ORIGIN)) continue;
+      const url = new URL(href, SITE_ORIGIN);
+      if (url.origin !== SITE_ORIGIN || !/^\/downloads\/[^/]/.test(url.pathname)) continue;
+      const fileDate = row.match(/<td\b[^>]*class=["']attachment-date["'][^>]*>\s*([^<]+)/i)?.[1].trim() ?? '';
+      const fileSize = row.match(/<td\b[^>]*class=["']attachment-size["'][^>]*>\s*([^<]+)/i)?.[1].trim() ?? '';
+      return { token: url.href, fileName, fileDate, fileSize, fileSizeBytes: parseSize(fileSize) };
+    }
+  }
+  return null;
 }
 
 export function parseSize(size: string): number {
@@ -201,14 +208,18 @@ export async function fetchCatalog(
   const first = await fetchJson<WpPost[]>(
     `${API_BASE}/posts?categories=${TRAINER_CATEGORY_ID}&per_page=${PAGE_SIZE}&page=1&orderby=date&order=desc&_fields=${FIELDS}`,
   );
-  const totalPages = Number(first.headers.get('X-WP-TotalPages') ?? 1);
-  const total = Number(first.headers.get('X-WP-Total') ?? first.data.length);
+  const totalPages = Number(first.headers.get('X-WP-TotalPages'));
+  const total = Number(first.headers.get('X-WP-Total'));
+  if (!Number.isSafeInteger(total) || total <= 0 || totalPages !== Math.ceil(total / PAGE_SIZE)) {
+    throw new Error('官网目录分页信息异常，未覆盖本地目录');
+  }
   const entries = first.data.map(toEntry);
   onProgress?.(1, totalPages);
 
   const rest = Array.from({ length: Math.max(0, totalPages - 1) }, (_v, i) => i + 2);
   let done = 1;
   const queue = [...rest];
+  const failed: number[] = [];
   const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
     for (;;) {
       const page = queue.shift();
@@ -218,8 +229,8 @@ export async function fetchCatalog(
           `${API_BASE}/posts?categories=${TRAINER_CATEGORY_ID}&per_page=${PAGE_SIZE}&page=${page}&orderby=date&order=desc&_fields=${FIELDS}`,
         );
         entries.push(...result.data.map(toEntry));
-      } catch (error) {
-        console.warn(`[site] 第 ${page} 页抓取失败，已跳过`, error);
+      } catch {
+        failed.push(page);
       } finally {
         done += 1;
         onProgress?.(done, totalPages);
@@ -227,14 +238,20 @@ export async function fetchCatalog(
     }
   });
   await Promise.all(workers);
+  if (failed.length) {
+    throw new Error(`官网目录第 ${failed.sort((a, b) => a - b).join('、')} 页失败，已保留原目录，请重试`);
+  }
 
   const unique = new Map<number, CatalogEntry>();
   for (const entry of entries) unique.set(entry.id, entry);
-  return { entries: [...unique.values()].sort((a, b) => (a.postDate < b.postDate ? 1 : -1)), total };
+  if (unique.size !== total || entries.length !== total) {
+    throw new Error(`官网目录不完整（${unique.size}/${total}），已保留原目录，请重试`);
+  }
+  return { entries: [...unique.values()].sort((a, b) => b.postDate.localeCompare(a.postDate)), total };
 }
 
 /** 按 ID 批量取最新状态，用于「检查更新」（一次请求覆盖全部已安装项）。 */
-export async function fetchPostsByIds(ids: number[]): Promise<CatalogEntry[]> {
+export async function fetchPostsByIds(ids: number[], signal?: AbortSignal): Promise<CatalogEntry[]> {
   if (ids.length === 0) return [];
   const chunks: number[][] = [];
   for (let i = 0; i < ids.length; i += 100) chunks.push(ids.slice(i, i + 100));
@@ -242,6 +259,7 @@ export async function fetchPostsByIds(ids: number[]): Promise<CatalogEntry[]> {
   for (const chunk of chunks) {
     const { data } = await fetchJson<WpPost[]>(
       `${API_BASE}/posts?include=${chunk.join(',')}&per_page=100&_fields=${FIELDS}`,
+      signal,
     );
     all.push(...data.map(toEntry));
   }
@@ -257,10 +275,11 @@ const detailCache = new Map<number, { at: number; payload: DetailPayload }>();
 const DETAIL_TTL = 10 * 60 * 1000;
 
 /** 详情页 HTML 才有下载令牌与完整快捷键表，按需拉取并缓存。 */
-export async function fetchDetail(siteUrl: string, id: number): Promise<DetailPayload> {
+export async function fetchDetail(siteUrl: string, id: number, signal?: AbortSignal): Promise<DetailPayload> {
+  signal?.throwIfAborted();
   const cached = detailCache.get(id);
   if (cached && Date.now() - cached.at < DETAIL_TTL) return cached.payload;
-  const { body } = await fetchText(siteUrl);
+  const { body } = await fetchText(siteUrl, {}, signal);
   const payload: DetailPayload = { info: parseDownloadInfo(body), options: parseOptions(body) };
   detailCache.set(id, { at: Date.now(), payload });
   return payload;

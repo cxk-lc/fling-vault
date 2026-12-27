@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CatalogEntry, LibraryEntry } from '@shared/types';
 import { api } from './lib/api';
-import { formatDate, matchScore } from './lib/format';
+import { formatDate } from './lib/format';
+import { rankResults } from './lib/results';
 import { useVault } from './state/useVault';
 import { Rail, TitleBar, type ViewKey } from './components/Shell';
 import { Toolbar, type SortKey } from './components/Toolbar';
@@ -94,22 +95,7 @@ export default function App() {
       source = list.map((item) => ({ entry: toCatalog(item), installed: item }));
     }
 
-    if (query.trim()) {
-      source = source
-        .map((item) => ({ item, score: matchScore(item.entry.keywords, query) }))
-        .filter((row) => row.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .map((row) => row.item);
-    }
-
-    if (sort === 'name') {
-      source = [...source].sort((a, b) => a.entry.title.localeCompare(b.entry.title, 'zh-Hans-CN'));
-    } else if (sort === 'installed') {
-      source = [...source].sort((a, b) => (b.installed?.installedAt ?? 0) - (a.installed?.installedAt ?? 0));
-    } else {
-      source = [...source].sort((a, b) => (a.entry.lastUpdated < b.entry.lastUpdated ? 1 : -1));
-    }
-    return source;
+    return rankResults(source, query, sort);
   }, [activeTag, installedMap, query, sort, view, vault.catalog, vault.library]);
 
   useEffect(() => {
@@ -118,18 +104,18 @@ export default function App() {
   }, [view, activeTag, query, sort]);
 
   useEffect(() => {
-    if (vault.booting || autoSynced.current) return;
+    if (vault.booting || vault.loadProblem || autoSynced.current) return;
     if (vault.catalog.length > 0 || vault.syncing) return;
     autoSynced.current = true;
     vault.sync();
-  }, [vault.booting, vault.catalog.length, vault.syncing, vault.sync]);
+  }, [vault.booting, vault.loadProblem, vault.catalog.length, vault.syncing, vault.sync]);
 
   useEffect(() => {
     if (autoChecked.current) return;
     if (!vault.settings?.autoCheckUpdates) return;
     if (vault.library.length === 0) return;
-    autoChecked.current = true;
     const timer = setTimeout(() => {
+      autoChecked.current = true;
       vault.checkUpdates().catch(() => undefined);
     }, 2500);
     return () => clearTimeout(timer);
@@ -156,7 +142,7 @@ export default function App() {
   const selected: DrawerTarget | null = useMemo(() => {
     if (selectedId === null) return null;
     const installed = installedMap.get(selectedId);
-    const entry = catalogMap.get(selectedId) ?? (installed ? toCatalog(installed) : undefined);
+    const entry = installed?.updateCandidate ?? catalogMap.get(selectedId) ?? (installed ? toCatalog(installed) : undefined);
     if (!entry) return null;
     return { entry, installed };
   }, [catalogMap, installedMap, selectedId]);
@@ -229,7 +215,7 @@ export default function App() {
         <EmptyState
           mark="No favorites"
           title="还没有收藏"
-          text="在修改器详情里点星标即可加入收藏，之后用快捷启动面板（Ctrl+Alt+F）快速拉起。"
+          text="在修改器详情里点星标即可加入收藏，之后用快捷启动面板快速拉起。"
           actionLabel="浏览全部修改器"
           onAction={() => setView('catalog')}
         />
@@ -250,6 +236,7 @@ export default function App() {
   return (
     <div className="shell">
       <TitleBar
+        hotkey={vault.settings?.activeHotkey?.replace(/Control/gi, 'Ctrl') ?? '热键未启用'}
         syncLabel={vault.catalogAt ? `目录更新于 ${formatDate(vault.catalogAt)}` : '目录未同步'}
         onQuickLaunch={() => api().system.togglePanel()}
       />
@@ -269,6 +256,12 @@ export default function App() {
       />
 
       <main className="main">
+        {vault.loadProblem ? (
+          <div className="inline-problem" role="alert">
+            <span>部分数据未能读取 · {vault.loadProblem}</span>
+            <button type="button" className="btn btn--sm" disabled={vault.booting} onClick={vault.refreshAll}>重新读取</button>
+          </div>
+        ) : null}
         <Toolbar
           query={query}
           onQuery={setQuery}
@@ -328,6 +321,7 @@ export default function App() {
 
         {selected ? (
           <DetailDrawer
+            key={selected.entry.id}
             target={selected}
             download={vault.downloads[selected.entry.id]}
             onClose={() => setSelectedId(null)}

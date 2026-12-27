@@ -16,7 +16,7 @@ import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { IPC } from './shared/constants';
-import type { AppInfo, CatalogEntry, DownloadProgress, LaunchResult, Settings } from './shared/types';
+import type { AppInfo, CatalogEntry, ClientSettings, EntryChanges, LaunchResult, Settings } from './shared/types';
 import {
   appStats,
   checkUpdates,
@@ -30,7 +30,8 @@ import {
   syncCatalog,
 } from './services/library';
 import { cancelDownload, installTrainer } from './services/installer';
-import { ElevationCanceledError, ElevationRequiredError, launchTrainer } from './services/launcher';
+import { launchWithFallback } from './services/launcher';
+import { PanelHotkey } from './services/hotkey';
 import { fetchDetail } from './services/site';
 import { log } from './services/logger';
 
@@ -49,6 +50,8 @@ let mainWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quitting = false;
+const hotkey = new PanelHotkey(globalShortcut, togglePanel);
+const downloads = new Map<number, ReturnType<typeof installTrainer>>();
 
 function rendererUrl(hash = ''): string {
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -118,6 +121,17 @@ function resolveAppInfo(): AppInfo {
   };
 }
 
+function openMainWindow(): void {
+  if (quitting || !app.isReady()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 function createMainWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1340,
@@ -141,34 +155,43 @@ function createMainWindow(): void {
     },
   });
 
-  mainWindow.loadURL(rendererUrl());
-  log('window', 'construct', rendererUrl());
-  mainWindow.webContents.on('did-fail-load', (_event, code, desc, url) => {
-    log('window', 'did-fail-load', code, desc, url);
-    mainWindow?.show();
+  const win = mainWindow;
+  // 只有从未显示过的主窗需要启动兜底。手动收起后不再强制显示。
+  let shown = false;
+  const revealInitially = () => {
+    if (!shown && !win.isDestroyed() && !quitting) win.show();
+  };
+  const timer = setTimeout(revealInitially, 4000);
+  win.once('show', () => {
+    shown = true;
+    clearTimeout(timer);
   });
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+  win.webContents.on('did-fail-load', (_event, code, desc, url) => {
+    log('window', 'did-fail-load', code, desc, url);
+    revealInitially();
+  });
+  win.webContents.on('render-process-gone', (_event, details) => {
     log('window', 'render-process-gone', details.reason);
   });
-  mainWindow.once('ready-to-show', () => {
-    log('window', 'ready-to-show');
-    mainWindow?.show();
-  });
-  // 兜底：即便 ready-to-show 未触发，也不让主窗口永久隐藏
-  setTimeout(() => {
-    if (mainWindow && !mainWindow.isVisible()) mainWindow.show();
-  }, 4000);
-
-  mainWindow.on('close', (event) => {
-    if (!quitting && getSettings().closeToTray) {
-      event.preventDefault();
-      mainWindow?.hide();
+  win.once('ready-to-show', revealInitially);
+  win.on('close', (event) => {
+    if (quitting) return;
+    event.preventDefault();
+    try {
+      if (getSettings().closeToTray) {
+        win.hide();
+        return;
+      }
+    } catch (error) {
+      log('window', 'settings-unavailable', String(error));
     }
+    app.quit();
   });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  win.on('closed', () => {
+    clearTimeout(timer);
+    if (mainWindow === win) mainWindow = null;
   });
+  win.loadURL(rendererUrl()).catch(error => log('window', 'load-failed', String(error)));
 
   if (isDev) {
     mainWindow.webContents.on('before-input-event', (_event, input) => {
@@ -206,87 +229,94 @@ function createPanelWindow(): void {
   });
 }
 
-function togglePanel(): void {
+function showPanel(reset = false): void {
   if (!panelWindow) createPanelWindow();
   if (!panelWindow) return;
-  if (panelWindow.isVisible()) {
-    panelWindow.hide();
-    return;
-  }
   panelWindow.center();
   panelWindow.show();
   panelWindow.focus();
-  panelWindow.webContents.send(IPC.eventQuickToggle);
+  if (reset) panelWindow.webContents.send(IPC.eventQuickToggle);
+}
+
+function togglePanel(): void {
+  if (panelWindow?.isVisible()) panelWindow.hide();
+  else showPanel(true);
 }
 
 function send(channel: string, payload?: unknown): void {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
+  const windows = channel === IPC.eventLibrary ? [mainWindow, panelWindow] : [mainWindow];
+  for (const win of windows) {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      try {
+        win.webContents.send(channel, payload);
+      } catch (error) {
+        log('ipc', 'send-failed', channel, String(error));
+      }
+    }
   }
 }
 
-function registerHotkey(hotkey: string): boolean {
-  globalShortcut.unregisterAll();
+function publishLibrary(): void {
+  const snapshot = getLibrary();
+  send(IPC.eventLibrary, snapshot);
+  refreshTrayMenu(snapshot);
+}
+
+async function launch(id: number): Promise<LaunchResult> {
+  const result = await launchWithFallback(id);
+  if (result.ok) publishLibrary();
+  return result;
+}
+
+function refreshTrayMenu(snapshot?: ReturnType<typeof getLibrary>): void {
+  if (!tray || tray.isDestroyed()) return;
+  let recent: ReturnType<typeof getLibrary> = [];
   try {
-    return globalShortcut.register(hotkey, () => togglePanel());
+    recent = (snapshot ?? getLibrary()).slice()
+      .sort((a, b) => (b.lastLaunchedAt ?? 0) - (a.lastLaunchedAt ?? 0))
+      .slice(0, 4);
   } catch (error) {
-    console.warn('[hotkey] 注册失败', error);
-    return false;
+    log('tray', 'library-unavailable', String(error));
   }
-}
-
-function recentItems(limit = 5) {
-  return getLibrary()
-    .slice()
-    .sort((a, b) => (b.lastLaunchedAt ?? 0) - (a.lastLaunchedAt ?? 0))
-    .slice(0, limit);
+  const accelerator = hotkey.active?.replace(/Control/gi, 'Ctrl') ?? '热键未启用';
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '打开 FLiNG Vault', click: openMainWindow },
+    { label: `快捷启动面板  ${accelerator}`, click: togglePanel },
+    { type: 'separator' },
+    ...recent.map((item) => ({
+      label: `启动 · ${item.title}`,
+      click: async () => {
+        const result = await launch(item.id);
+        if (!result.ok || result.warning) {
+          await dialog.showMessageBox({
+            type: result.ok || result.code === 'CANCELED' ? 'info' : 'error',
+            title: 'FLiNG Vault',
+            message: result.ok ? result.warning! : result.message,
+          });
+        }
+      },
+    })),
+    { type: 'separator' },
+    { label: '退出', click: () => app.quit() },
+  ]));
 }
 
 function buildTray(): void {
   tray = new Tray(trayImage());
   tray.setToolTip('FLiNG Vault — 风灵月影修改器库');
-  const menu = Menu.buildFromTemplate([
-    {
-      label: '打开 FLiNG Vault',
-      click: () => {
-        mainWindow?.show();
-        mainWindow?.focus();
-      },
-    },
-    { label: '快捷启动面板  Ctrl+Alt+F', click: () => togglePanel() },
-    { type: 'separator' },
-    ...recentItems(4).map((item) => ({
-      label: `启动 · ${item.title}`,
-      click: () => {
-        launchTrainer(item.id).catch((error) => {
-          if (error instanceof ElevationCanceledError) return;
-          dialog.showErrorBox('启动失败', String(error?.message ?? error));
-        });
-      },
-    })),
-    { type: 'separator' },
-    {
-      label: '退出',
-      click: () => {
-        quitting = true;
-        app.quit();
-      },
-    },
-  ]);
-  tray.setContextMenu(menu);
-  tray.on('double-click', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
-  });
+  tray.on('double-click', openMainWindow);
+  refreshTrayMenu();
+}
+
+function clientSettings(): ClientSettings {
+  return { ...getSettings(), activeHotkey: hotkey.active };
 }
 
 function registerIpc(): void {
   ipcMain.handle(IPC.catalogList, () => getCatalog());
 
   ipcMain.handle(IPC.catalogSync, async () => {
-    const result = await syncCatalog((done, total) => send(IPC.eventSync, { done, total }));
-    send(IPC.eventLibrary);
-    return result;
+    return syncCatalog((done, total) => send(IPC.eventSync, { done, total }));
   });
 
   ipcMain.handle(IPC.catalogDetail, async (_event, entry: CatalogEntry) => {
@@ -297,72 +327,68 @@ function registerIpc(): void {
   ipcMain.handle(IPC.libraryList, () => getLibrary());
 
   ipcMain.handle(IPC.downloadStart, async (_event, entry: CatalogEntry) => {
-    const result = await installTrainer(entry, (progress: DownloadProgress) => {
+    if (quitting) throw new Error('应用正在退出');
+    if (downloads.has(entry.id)) throw new Error('该修改器正在下载中');
+    let canceled = false;
+    const task = installTrainer(entry, (progress) => {
+      if (progress.state === 'canceled') canceled = true;
       send(IPC.eventDownload, progress);
     });
-    send(IPC.eventLibrary);
-    return result.entry;
+    downloads.set(entry.id, task);
+    try {
+      const result = await task;
+      publishLibrary();
+      return result.entry;
+    } catch (error) {
+      if (canceled) return null;
+      throw error;
+    } finally {
+      downloads.delete(entry.id);
+    }
   });
 
   ipcMain.handle(IPC.downloadCancel, (_event, id: number) => cancelDownload(id));
-
-  ipcMain.handle(IPC.trainerLaunch, async (_event, id: number): Promise<LaunchResult> => {
-    const fail = (error: unknown): LaunchResult => {
-      const err = error as Error;
-      const code =
-        err instanceof ElevationCanceledError
-          ? 'CANCELED'
-          : err instanceof ElevationRequiredError
-            ? 'ELEVATION'
-            : 'ERROR';
-      return { ok: false, code, message: err?.message ?? '未知错误' };
-    };
-
-    try {
-      return { ok: true, ...(await launchTrainer(id)) };
-    } catch (error) {
-      // 非管理员模式被系统拒绝时，自动改走提权
-      if (error instanceof ElevationRequiredError) {
-        try {
-          return { ok: true, ...(await launchTrainer(id, true)), fallback: true };
-        } catch (inner) {
-          return fail(inner);
-        }
-      }
-      return fail(error);
-    }
-  });
+  ipcMain.handle(IPC.trainerLaunch, (_event, id: number) => launch(id));
 
   ipcMain.handle(IPC.appInfo, () => resolveAppInfo());
 
   ipcMain.handle(IPC.trainerRemove, (_event, id: number) => {
     const ok = removeEntry(id);
-    send(IPC.eventLibrary);
+    if (ok) publishLibrary();
     return ok;
   });
 
   ipcMain.handle(IPC.trainerPatch, (_event, id: number, patch: Record<string, unknown>) => {
-    const result = patchEntry(id, patch);
-    send(IPC.eventLibrary);
+    // 渲染层只能编辑用户字段，不能改变文件归属或版本基线。
+    const changes: EntryChanges = {};
+    if (typeof patch.favorite === 'boolean') changes.favorite = patch.favorite;
+    if (typeof patch.note === 'string') changes.note = patch.note;
+    if (Array.isArray(patch.tags) && patch.tags.every(tag => typeof tag === 'string')) changes.tags = patch.tags;
+    if (!Object.keys(changes).length) throw new Error('没有可保存的修改');
+    const result = patchEntry(id, changes);
+    if (!result) throw new Error('该条目已被移除');
+    publishLibrary();
     return result;
   });
 
   ipcMain.handle(IPC.updatesCheck, async () => {
     const result = await checkUpdates();
-    send(IPC.eventLibrary);
+    if (result.checked) publishLibrary();
     return result;
   });
 
   ipcMain.handle(IPC.stats, () => appStats());
 
-  ipcMain.handle(IPC.settingsGet, () => getSettings());
+  ipcMain.handle(IPC.settingsGet, clientSettings);
 
   ipcMain.handle(IPC.settingsSet, (_event, patch: Partial<Settings>) => {
-    const next = setSettings(patch);
-    if (patch.hotkey) registerHotkey(next.hotkey);
-    return next;
+    const { downloadDir, launchAsAdmin, closeToTray, autoCheckUpdates, hotkey: next } = { ...getSettings(), ...patch };
+    hotkey.change(next, value => setSettings({ downloadDir, launchAsAdmin, closeToTray, autoCheckUpdates, hotkey: value }));
+    refreshTrayMenu();
+    return clientSettings();
   });
 
+  ipcMain.handle(IPC.panelShow, () => showPanel());
   ipcMain.handle(IPC.panelToggle, () => togglePanel());
   ipcMain.handle(IPC.panelHide, () => panelWindow?.hide());
 
@@ -383,29 +409,32 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
-  });
+  app.on('second-instance', openMainWindow);
 
   app.whenReady().then(() => {
     log('app', 'ready', { packaged: app.isPackaged, appPath: app.getAppPath() });
     registerAppProtocol();
     Menu.setApplicationMenu(null);
     registerIpc();
+    try {
+      hotkey.change(getSettings().hotkey, () => undefined);
+    } catch (error) {
+      log('hotkey', 'startup-failed', String(error));
+    }
     createMainWindow();
     createPanelWindow();
     buildTray();
-    registerHotkey(getSettings().hotkey);
-
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
-      mainWindow?.show();
-    });
+    app.on('activate', openMainWindow);
   });
 
-  app.on('before-quit', () => {
+  app.on('before-quit', event => {
+    const alreadyQuitting = quitting;
     quitting = true;
+    if (!downloads.size) return;
+    event.preventDefault();
+    if (alreadyQuitting) return;
+    for (const id of downloads.keys()) cancelDownload(id);
+    void Promise.allSettled([...downloads.values()]).then(() => app.quit());
   });
 
   app.on('will-quit', () => {

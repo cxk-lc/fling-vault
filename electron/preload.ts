@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC } from './shared/constants';
-import type { CatalogEntry, DownloadProgress, LaunchResult, Settings } from './shared/types';
+import type { CatalogEntry, DownloadProgress, EntryChanges, LaunchResult, LibraryEntry, Settings } from './shared/types';
 
 const api = {
   catalog: {
@@ -10,7 +10,7 @@ const api = {
   },
   library: {
     list: () => ipcRenderer.invoke(IPC.libraryList),
-    patch: (id: number, patch: Record<string, unknown>) => ipcRenderer.invoke(IPC.trainerPatch, id, patch),
+    patch: (id: number, patch: EntryChanges) => ipcRenderer.invoke(IPC.trainerPatch, id, patch),
     remove: (id: number) => ipcRenderer.invoke(IPC.trainerRemove, id),
   },
   download: {
@@ -30,6 +30,7 @@ const api = {
     stats: () => ipcRenderer.invoke(IPC.stats),
     info: () => ipcRenderer.invoke(IPC.appInfo),
     togglePanel: () => ipcRenderer.invoke(IPC.panelToggle),
+    showPanel: () => ipcRenderer.invoke(IPC.panelShow),
     hidePanel: () => ipcRenderer.invoke(IPC.panelHide),
     reveal: (target: string) => ipcRenderer.invoke(IPC.shellReveal, target),
     openSite: (url: string) => ipcRenderer.invoke(IPC.shellOpenSite, url),
@@ -37,7 +38,7 @@ const api = {
   on: {
     download: (handler: (progress: DownloadProgress) => void) => subscribe(IPC.eventDownload, handler),
     sync: (handler: (state: { done: number; total: number }) => void) => subscribe(IPC.eventSync, handler),
-    library: (handler: () => void) => subscribe(IPC.eventLibrary, handler),
+    library: (handler: (items: LibraryEntry[]) => void) => subscribe(IPC.eventLibrary, handler),
     quickToggle: (handler: () => void) => subscribe(IPC.eventQuickToggle, handler),
   },
 };

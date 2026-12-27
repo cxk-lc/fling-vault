@@ -2,36 +2,33 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LibraryEntry } from '@shared/types';
 import { api } from '../lib/api';
 import { matchScore, relativeTime } from '../lib/format';
+import { useLibrary } from '../state/useLibrary';
 
 export default function QuickPanel() {
-  const [library, setLibrary] = useState<LibraryEntry[]>([]);
+  const { library, refreshLibrary } = useLibrary();
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
+  const [message, setMessage] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const reload = () => {
-    api()
-      .library.list()
-      .then(setLibrary)
-      .catch(() => undefined);
-  };
-
   useEffect(() => {
+    const reload = () => refreshLibrary().catch(error => setMessage(`读取本地库失败：${error.message}`));
     reload();
-    const offLibrary = api().on.library(reload);
+    let focusTimer = setTimeout(() => inputRef.current?.focus(), 60);
     const offToggle = api().on.quickToggle(() => {
+      setMessage('');
+      reload();
       setQuery('');
       setIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 30);
+      clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => inputRef.current?.focus(), 30);
     });
-    const focusTimer = setTimeout(() => inputRef.current?.focus(), 60);
     return () => {
-      offLibrary();
       offToggle();
       clearTimeout(focusTimer);
     };
-  }, []);
+  }, [refreshLibrary]);
 
   const rows = useMemo(() => {
     const base = [...library].sort((a, b) => {
@@ -52,23 +49,32 @@ export default function QuickPanel() {
   }, [query]);
 
   useEffect(() => {
+    setIndex(value => Math.min(value, Math.max(0, rows.length - 1)));
+  }, [rows.length]);
+
+  useEffect(() => {
     const node = listRef.current?.children[index] as HTMLElement | undefined;
     node?.scrollIntoView({ block: 'nearest' });
   }, [index]);
 
   const launch = async (entry: LibraryEntry) => {
-    await api().system.hidePanel();
+    setMessage('');
     try {
-      await api().trainer.launch(entry.id);
-    } catch {
-      /* 主窗口会给出提示 */
+      await api().system.hidePanel();
+      const result = await api().trainer.launch(entry.id);
+      if (result.ok && !result.warning) return;
+      setMessage(result.ok ? result.warning! : result.message);
+    } catch (error) {
+      setMessage(`启动失败：${(error as Error).message}`);
     }
+    await api().system.showPanel();
+    inputRef.current?.focus();
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setIndex((value) => Math.min(rows.length - 1, value + 1));
+      setIndex((value) => Math.max(0, Math.min(rows.length - 1, value + 1)));
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       setIndex((value) => Math.max(0, value - 1));
@@ -133,7 +139,7 @@ export default function QuickPanel() {
         </div>
 
         <div className="quick__foot">
-          <span>↑↓ 选择</span>
+          {message ? <span role="alert" style={{ color: 'var(--amber)' }}>{message}</span> : <span>↑↓ 选择</span>}
           <span>ENTER 启动</span>
           <span>ESC 关闭</span>
           <span style={{ marginLeft: 'auto' }}>{rows.length} 项</span>

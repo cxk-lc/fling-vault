@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { findEntry, getSettings, patchEntry } from './library';
+import { isCommitting } from './downloadTasks';
 import { log } from './logger';
+import type { LaunchResult } from '../shared/types';
 
 const children = new Map<number, number>();
 
@@ -184,7 +186,8 @@ async function launchDirect(filePath: string, cwd: string): Promise<LaunchOutcom
 export async function launchTrainer(
   id: number,
   asAdminOverride?: boolean,
-): Promise<{ pid?: number; elevated: boolean; fallback?: boolean }> {
+): Promise<{ pid?: number; elevated: boolean; warning?: string }> {
+  if (isCommitting(id)) throw new Error('正在替换文件，请在安装完成后启动');
   const entry = findEntry(id);
   if (!entry) throw new Error('该修改器尚未安装');
   if (!existsSync(entry.filePath)) throw new Error('修改器文件已丢失，请重新下载');
@@ -217,11 +220,36 @@ export async function launchTrainer(
   }
 
   if (outcome.pid) children.set(id, outcome.pid);
-  const current = findEntry(id);
-  patchEntry(id, { lastLaunchedAt: Date.now(), launchCount: (current?.launchCount ?? 0) + 1 });
+  let warning: string | undefined;
+  try {
+    const current = findEntry(id);
+    if (current && current.installationId === entry.installationId) {
+      patchEntry(id, { lastLaunchedAt: Date.now(), launchCount: current.launchCount + 1 });
+    }
+  } catch (error) {
+    // 进程已经启动，保存最近使用失败不能导致用户重复启动。
+    log('launch', 'history-save-failed', String(error));
+    warning = '程序已启动，但最近启动记录保存失败';
+  }
   log('launch', 'ok', { method: outcome.method, pid: outcome.pid, windowTitle: outcome.windowTitle });
 
-  return { pid: outcome.pid, elevated: outcome.elevated };
+  return { pid: outcome.pid, elevated: outcome.elevated, warning };
+}
+
+/** 主窗口、面板与托盘共享一次普通启动和至多一次必要的提权回退。 */
+export async function launchWithFallback(id: number): Promise<LaunchResult> {
+  try {
+    try {
+      return { ok: true, ...(await launchTrainer(id)) };
+    } catch (error) {
+      if (!(error instanceof ElevationRequiredError)) throw error;
+      return { ok: true, ...(await launchTrainer(id, true)), fallback: true };
+    }
+  } catch (error) {
+    const code = error instanceof ElevationCanceledError ? 'CANCELED'
+      : error instanceof ElevationRequiredError ? 'ELEVATION' : 'ERROR';
+    return { ok: false, code, message: (error as Error).message ?? '未知错误' };
+  }
 }
 
 export function isTrainerRunning(id: number): boolean {

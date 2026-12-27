@@ -2,9 +2,10 @@ import type { FC } from 'react';
 import type { DownloadProgress } from '@shared/types';
 import { formatBytes, formatSpeed } from '../lib/format';
 import type { ToastState } from '../state/useVault';
+import { canCancel } from '../lib/download';
 
 export const Transfers: FC<{ items: DownloadProgress[]; onCancel: (id: number) => void }> = ({ items, onCancel }) => {
-  const active = items.filter((item) => item.state === 'downloading' || item.state === 'preparing');
+  const active = items.filter(canCancel);
   if (active.length === 0) return null;
   return (
     <div className="transfers">

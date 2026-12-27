@@ -12,22 +12,23 @@ export type ViewKey = 'catalog' | 'installed' | 'updates' | 'favorites';
 
 interface TitleBarProps {
   syncLabel: string;
+  hotkey: string;
   onQuickLaunch: () => void;
 }
 
-export const TitleBar: FC<TitleBarProps> = ({ syncLabel, onQuickLaunch }) => (
+export const TitleBar: FC<TitleBarProps> = ({ syncLabel, hotkey, onQuickLaunch }) => (
   <header className="titlebar">
     <span className="titlebar__mark">F</span>
     <span className="titlebar__name">FLiNG Vault</span>
     <span className="titlebar__sep" />
     <span className="titlebar__sub">风灵月影修改器库</span>
     <span className="titlebar__spacer" />
-    <span className="titlebar__sub" style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}>
+    <span className="titlebar__sub" style={{ fontFamily: 'var(--font-mono)', fontSize: 13, }}>
       {syncLabel}
     </span>
     <button className="titlebar__quick" type="button" onClick={onQuickLaunch}>
       快捷启动
-      <kbd>Ctrl Alt F</kbd>
+      <kbd>{hotkey}</kbd>
     </button>
   </header>
 );

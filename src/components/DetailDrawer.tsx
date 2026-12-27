@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FC } from 'react';
-import type { CatalogEntry, DownloadProgress, LibraryEntry } from '@shared/types';
+import type { CatalogEntry, DownloadProgress, EntryChanges, LibraryEntry } from '@shared/types';
 import type { DetailPayload } from '../lib/api';
 import { api } from '../lib/api';
+import { canCancel, isActive } from '../lib/download';
 import { formatBytes, formatDate, formatDateTime, relativeTime } from '../lib/format';
 import { IconClose, IconExternal, IconFolder, IconPlay, IconRefresh, IconStar, IconTrash } from './Icon';
 
@@ -18,7 +19,7 @@ interface DetailDrawerProps {
   onCancel: (id: number) => void;
   onLaunch: (id: number, title: string) => void;
   onRemove: (id: number, title: string) => void;
-  onPatch: (id: number, patch: Record<string, unknown>) => void;
+  onPatch: (id: number, patch: EntryChanges) => void;
   onReveal: (path: string) => void;
   onOpenSite: (url: string) => void;
 }
@@ -38,6 +39,8 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
   const { entry, installed } = target;
   const [detail, setDetail] = useState<DetailPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [detailFailed, setDetailFailed] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [tagInput, setTagInput] = useState('');
   const [note, setNote] = useState(installed?.note ?? '');
@@ -46,16 +49,19 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
 
   useEffect(() => {
     let alive = true;
+    setDetail(null);
+    setDetailFailed(false);
     setShowAll(false);
     setConfirmDelete(false);
-    setNote(installed?.note ?? '');
     setLoading(true);
     api()
       .catalog.detail(entry)
       .then((payload) => {
         if (alive) setDetail(payload);
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (alive) setDetailFailed(true);
+      })
       .finally(() => {
         if (alive) setLoading(false);
       });
@@ -64,7 +70,7 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entry.id]);
+  }, [entry.id, entry.siteUrl, attempt]);
 
   useEffect(() => {
     setNote(installed?.note ?? '');
@@ -76,7 +82,7 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
   }, [detail, installed]);
 
   const visibleOptions = showAll ? options : options.slice(0, 24);
-  const downloading = download && download.state !== 'done' && download.state !== 'error';
+  const downloading = download && isActive(download);
   const version = installed?.version || (detail?.info ? detail.info.fileName : '') || '—';
   const fileSize = installed?.fileSize || detail?.info?.fileSizeBytes || 0;
   const canUpdate = Boolean(installed?.updateAvailable);
@@ -150,6 +156,7 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
               type="button"
               className={`btn btn--ghost ${confirmDelete ? 'btn--danger' : ''}`}
               title="删除本地文件"
+              disabled={Boolean(downloading)}
               onClick={() => {
                 if (confirmDelete) {
                   onRemove(installed.id, installed.title);
@@ -167,8 +174,8 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
         ) : (
           <>
             {downloading ? (
-              <button type="button" className="btn" onClick={() => onCancel(entry.id)}>
-                取消下载 {Math.round(download.percent)}%
+              <button type="button" className="btn" disabled={!canCancel(download)} onClick={() => onCancel(entry.id)}>
+                {canCancel(download) ? `取消下载 ${Math.round(download.percent)}%` : '正在安装…'}
               </button>
             ) : (
               <button type="button" className="btn btn--primary" onClick={() => onInstall(entry)}>
@@ -184,6 +191,12 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
       </div>
 
       <div className="drawer__scroll" ref={scrollRef}>
+        {detailFailed && !installed?.optionKeys?.length ? (
+          <div className="inline-problem" role="alert">
+            详情加载失败
+            <button type="button" className="btn btn--sm" onClick={() => setAttempt(value => value + 1)}>重试</button>
+          </div>
+        ) : null}
         {downloading ? (
           <div style={{ marginTop: 14 }}>
             <div className="transfer__bar" style={{ marginTop: 0 }}>
@@ -287,7 +300,7 @@ export const DetailDrawer: FC<DetailDrawerProps> = ({
         ) : null}
 
         <div className="section-label">来源</div>
-        <div style={{ fontSize: 11.5, color: 'var(--text-faint)', lineHeight: 1.8 }}>
+        <div style={{ fontSize: 13, color: 'var(--text-faint)', lineHeight: 1.8 }}>
           <div>数据与文件均来自 flingtrainer.com（FLiNG）。</div>
           <button
             type="button"

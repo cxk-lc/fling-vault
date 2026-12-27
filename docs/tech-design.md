@@ -112,7 +112,7 @@ GET /downloads/<token>            → 302 download-trainer.php?path=/wp-content/
 
 ### 4.4 更新检测
 
-`GET /wp-json/wp/v2/posts?include=<id1,id2,...>` 一次请求覆盖全部已安装项（≤100/批），比较 `lastUpdated` 与 `postModified`。相比逐条拉详情，N 个修改器只需 1 个请求。
+`GET /wp-json/wp/v2/posts?include=<id1,id2,...>` 每批最多核对 100 条。比较 `lastUpdated` 与 `postModified`，只记录候选版本和检查状态。缺失 ID 或检查期间重装的条目标为未核验。下载前按 ID 读取对应帖子，文件和索引提交成功才推进已装基线。
 
 ## 5. 数据与存储
 
@@ -124,7 +124,7 @@ GET /downloads/<token>            → 302 download-trainer.php?path=/wp-content/
 | `library.json` | 已安装条目（含快捷键表快照、标签、备注、启动计数） | 每条 ~3 KB |
 | `catalog.json` | 官网目录摘要（不含正文 HTML） | 766 条 ≈ 300 KB |
 
-写入统一走 `JsonStore.write()`：`writeFileSync(tmp)` → `renameSync`，避免断电/崩溃产生半截 JSON；读取带内存缓存，失败回退默认值。
+写入统一走 `JsonStore.write()`。读取时仅文件不存在才用默认值，其他错误保留原件并上报。对外返回副本，写入唯一临时文件、改名成功后才发布缓存。目录和最后同步时间在 catalog.json 一同提交，分页失败不写入残缺目录。
 
 **惰性初始化**：`store` 实例不在模块顶层创建（`app.getPath('userData')` 依赖 `app.setName` 与 ready 时机），改为 `settingsStore()` 等工厂函数。
 
@@ -134,10 +134,10 @@ GET /downloads/<token>            → 302 download-trainer.php?path=/wp-content/
 
 `preparing → downloading → installing → done`，四点约束：
 
-1. 先写 `tmp/<slug>-<ts>.part`，完成后 `rename` 到 `library/<slug>/<fileName>.exe`；
-2. 进度每 240 ms 节流一次，速度用差值计算，避免 IPC 洪泛；
-3. `AbortController` 贯穿 fetch 与写流，取消时清理半截文件；
-4. 同 id 并发下载直接拒绝（`active` Map 去重）。
+1. 暂存到目标目录内的唯一 `.part` 文件。检查长度与 PE 头后开始提交，用同卷备份保护旧文件。提交失败时恢复原文件。
+2. 首尾进度立即发送，中间每 240 ms 节流，速度用差值计算。
+3. `AbortController` 贯穿帖子、详情、退避等待和流式写入。超时提示失败，用户取消后可以立即重试。
+4. 同一 ID 的安装与删除互斥。文件替换开始后不再接受取消，待提交结束再恢复启动。仅删除索引登记的文件及空目录。
 
 ### 6.2 提权启动（实测发现的硬约束）
 
@@ -152,11 +152,11 @@ await new Promise((resolve, reject) => {
 ```
 
 - 默认走 `powershell Start-Process -FilePath <exe> -WorkingDirectory <dir> -Verb RunAs`（弹 UAC）；
-- 若用户关闭了「管理员启动」，首次普通启动失败会被识别为 `ElevationRequiredError`，IPC 层自动回退到提权并返回 `fallback: true`，UI 提示「已提权」。
+- 若关闭「管理员启动」且普通启动遇到权限要求，`launchWithFallback` 至多回退一次。所有入口共用同一结果，取消授权不会再次请求。
 
 ### 6.3 快捷面板
 
-`globalShortcut.register('Control+Alt+F')` → 面板 `show + focus`，`blur` 自动隐藏。列表按「收藏 → 最近启动」排序，`↑↓` 选择、`Enter` 启动（先隐藏面板再 spawn，避免焦点抢占）、`Esc` 关闭。
+默认注册 `Control+Shift+F`，新热键注册且保存成功后才释放旧键。面板按收藏、最近启动排序。按 Enter 时先隐藏，失败恢复面板并显示原因。主进程提交库后将同一份快照送达两个窗口，并更新托盘菜单。窗口忽略此前发起的过期读取。
 
 ### 6.4 搜索与排序
 

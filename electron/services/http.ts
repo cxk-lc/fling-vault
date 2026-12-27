@@ -1,5 +1,10 @@
-import { createWriteStream, unlinkSync } from 'node:fs';
-import { MAX_RETRY, REQUEST_TIMEOUT, USER_AGENT } from '../shared/constants';
+import { createWriteStream } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream } from 'node:stream/web';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { MAX_RETRY, REQUEST_TIMEOUT, SITE_ORIGIN, USER_AGENT } from '../shared/constants';
 
 export interface FetchTextResult {
   body: string;
@@ -7,49 +12,50 @@ export interface FetchTextResult {
   status: number;
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 function headersFor(extra: Record<string, string> = {}): Record<string, string> {
   return {
     'User-Agent': USER_AGENT,
     'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8',
     Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-    Referer: 'https://flingtrainer.com/',
+    Referer: `${SITE_ORIGIN}/`,
     ...extra,
   };
 }
 
-/** 带超时、重试、退避的文本请求。 */
-export async function fetchText(url: string, extraHeaders: Record<string, string> = {}): Promise<FetchTextResult> {
+/** 外部取消同时截断当前请求和重试等待。每次尝试单独计时。 */
+export async function fetchText(
+  url: string,
+  extraHeaders: Record<string, string> = {},
+  signal?: AbortSignal,
+): Promise<FetchTextResult> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= MAX_RETRY; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT);
     try {
       const response = await fetch(url, {
         headers: headersFor(extraHeaders),
         redirect: 'follow',
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!response.ok) {
+        await response.body?.cancel();
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
       }
       const body = await response.text();
+      signal?.throwIfAborted();
       return { body, headers: response.headers, status: response.status };
     } catch (error) {
-      lastError = error;
-      if (attempt < MAX_RETRY) {
-        await sleep(400 * attempt * attempt);
-      }
-    } finally {
-      clearTimeout(timer);
+      signal?.throwIfAborted();
+      lastError = timeout.aborted ? new Error('请求超时') : error;
+      if (attempt < MAX_RETRY) await sleep(400 * attempt * attempt, undefined, { signal });
     }
   }
-  throw new Error(`请求失败：${url} — ${(lastError as Error)?.message ?? '未知错误'}`);
+  throw new Error(`请求失败：${(lastError as Error)?.message ?? '未知错误'}`);
 }
 
-export async function fetchJson<T>(url: string): Promise<{ data: T; headers: Headers }> {
-  const { body, headers } = await fetchText(url, { Accept: 'application/json' });
+export async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<{ data: T; headers: Headers }> {
+  const { body, headers } = await fetchText(url, { Accept: 'application/json' }, signal);
   return { data: JSON.parse(body) as T, headers };
 }
 
@@ -61,54 +67,45 @@ export interface DownloadOptions {
   signal?: AbortSignal;
 }
 
-/** 流式下载，返回实际字节数。失败时清理半截文件。 */
+/** 单次流式传输。pipeline 在首次写入前接管背压、异常和取消，关闭文件后才返回。 */
 export async function downloadToFile(options: DownloadOptions): Promise<{ bytes: number; total: number }> {
   const { url, targetPath, referer, onProgress, signal } = options;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 120000);
-  const abort = () => controller.abort();
-  signal?.addEventListener('abort', abort);
-
+  const timeout = AbortSignal.timeout(120_000);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let created = false;
   try {
+    combined.throwIfAborted();
     const response = await fetch(url, {
       headers: headersFor(referer ? { Referer: referer } : {}),
       redirect: 'follow',
-      signal: controller.signal,
+      signal: combined,
     });
-    if (!response.ok || !response.body) {
-      throw new Error(`下载失败 HTTP ${response.status}`);
+    if (response.status !== 200 || !response.body || /text\/html/i.test(response.headers.get('content-type') ?? '')) {
+      await response.body?.cancel();
+      throw new Error(`下载失败，未收到有效文件（HTTP ${response.status}）`);
     }
-    const total = Number(response.headers.get('content-length') ?? 0);
-    const stream = createWriteStream(targetPath);
-    const reader = response.body.getReader();
-    let received = 0;
-
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        received += value.byteLength;
-        const ok = stream.write(Buffer.from(value));
-        if (!ok) {
-          await new Promise<void>((resolve) => stream.once('drain', () => resolve()));
-        }
-        onProgress?.(received, total);
-      }
-    }
-    await new Promise<void>((resolve, reject) => {
-      stream.end(() => resolve());
-      stream.on('error', reject);
+    combined.throwIfAborted();
+    const total = response.headers.has('content-encoding') ? 0 : Number(response.headers.get('content-length') ?? 0);
+    let bytes = 0;
+    const progress = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        bytes += chunk.byteLength;
+        onProgress?.(bytes, total);
+        callback(null, chunk);
+      },
     });
-    return { bytes: received, total };
+    const source = Readable.fromWeb(response.body as ReadableStream<Uint8Array>);
+    const output = createWriteStream(targetPath, { flags: 'wx' });
+    output.once('open', () => { created = true; });
+    await pipeline(source, progress, output, { signal: combined });
+    combined.throwIfAborted();
+    if (!bytes || (total > 0 && bytes !== total)) throw new Error('下载文件为空或长度不完整');
+    return { bytes, total };
   } catch (error) {
-    try {
-      unlinkSync(targetPath);
-    } catch {
-      /* 文件可能尚未创建 */
+    if (created) {
+      await rm(targetPath, { force: true }).catch((cause) => console.warn('[download] 清理临时文件失败', cause));
     }
+    if (timeout.aborted && !signal?.aborted) throw new Error('下载超时，请重试');
     throw error;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', abort);
   }
 }

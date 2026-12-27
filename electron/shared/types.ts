@@ -46,18 +46,30 @@ export interface LibraryEntry {
   tags: string[];
   note?: string;
   updateAvailable?: boolean;
+  /** 远端候选仅供展示，已装时间字段只在安装成功时推进。 */
+  updateCandidate?: CatalogEntry;
+  /** 同一 ID 重装后不能被旧的检查请求覆盖。 */
+  installationId?: string;
   updateCheckedAt?: number;
   optionKeys: TrainerOption[];
 }
 
 export interface Settings {
   downloadDir: string;
+  downloadDirExplicit?: boolean;
   launchAsAdmin: boolean;
   closeToTray: boolean;
   hotkey: string;
+  hotkeyExplicit?: boolean;
   autoCheckUpdates: boolean;
-  lastSyncAt: number;
 }
+
+/** activeHotkey 是当前会话的注册结果，不写入 settings.json。 */
+export interface ClientSettings extends Settings {
+  activeHotkey: string | null;
+}
+
+export type EntryChanges = Partial<Pick<LibraryEntry, 'favorite' | 'tags' | 'note'>>;
 
 export interface DownloadProgress {
   id: number;
@@ -93,6 +105,7 @@ export interface ToastMessage {
 export interface CheckResult {
   checked: number;
   updates: number;
+  unchecked: number;
 }
 
 /** 安装信息：安装版取 exe 所在目录，便携版取 exe 所在文件夹 */
@@ -107,5 +120,5 @@ export interface AppInfo {
 }
 
 export type LaunchResult =
-  | { ok: true; pid?: number; elevated: boolean; fallback?: boolean }
+  | { ok: true; pid?: number; elevated: boolean; fallback?: boolean; warning?: string }
   | { ok: false; code: 'CANCELED' | 'ELEVATION' | 'ERROR'; message: string };

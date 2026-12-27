@@ -3,7 +3,9 @@ import type {
   AppStats,
   CatalogEntry,
   CheckResult,
+  ClientSettings,
   DownloadProgress,
+  EntryChanges,
   LaunchResult,
   LibraryEntry,
   Settings,
@@ -28,11 +30,11 @@ export interface VaultApi {
   };
   library: {
     list: () => Promise<LibraryEntry[]>;
-    patch: (id: number, patch: Record<string, unknown>) => Promise<LibraryEntry>;
+    patch: (id: number, patch: EntryChanges) => Promise<LibraryEntry>;
     remove: (id: number) => Promise<boolean>;
   };
   download: {
-    start: (entry: CatalogEntry) => Promise<LibraryEntry>;
+    start: (entry: CatalogEntry) => Promise<LibraryEntry | null>;
     cancel: (id: number) => Promise<boolean>;
   };
   trainer: {
@@ -40,14 +42,15 @@ export interface VaultApi {
     checkUpdates: () => Promise<CheckResult>;
   };
   settings: {
-    get: () => Promise<Settings>;
-    set: (patch: Partial<Settings>) => Promise<Settings>;
+    get: () => Promise<ClientSettings>;
+    set: (patch: Partial<Settings>) => Promise<ClientSettings>;
     pickFolder: () => Promise<string | null>;
   };
   system: {
     stats: () => Promise<AppStats>;
     info: () => Promise<AppInfo>;
     togglePanel: () => Promise<void>;
+    showPanel: () => Promise<void>;
     hidePanel: () => Promise<void>;
     reveal: (target: string) => Promise<void>;
     openSite: (url: string) => Promise<void>;
@@ -55,7 +58,7 @@ export interface VaultApi {
   on: {
     download: (handler: (progress: DownloadProgress) => void) => () => void;
     sync: (handler: (state: { done: number; total: number }) => void) => () => void;
-    library: (handler: () => void) => () => void;
+    library: (handler: (items: LibraryEntry[]) => void) => () => void;
     quickToggle: (handler: () => void) => () => void;
   };
 }

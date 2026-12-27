@@ -1,6 +1,7 @@
 import { useState, type FC } from 'react';
 import type { CatalogEntry, DownloadProgress, LibraryEntry } from '@shared/types';
 import { shortDate } from '../lib/format';
+import { isActive } from '../lib/download';
 import { IconPlay, IconStar } from './Icon';
 
 interface TrainerCardProps {
@@ -22,7 +23,7 @@ export const TrainerCard: FC<TrainerCardProps> = ({
 }) => {
   const [broken, setBroken] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const downloading = download && download.state !== 'done' && download.state !== 'error';
+  const downloading = download && isActive(download);
   const status = installed?.updateAvailable
     ? { label: '可更新', tone: 'chip--amber' }
     : installed

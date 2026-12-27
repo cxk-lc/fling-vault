@@ -1,12 +1,13 @@
 import { useEffect, useState, type FC } from 'react';
-import type { AppInfo, Settings } from '@shared/types';
+import type { AppInfo, ClientSettings, Settings } from '@shared/types';
 import { IconClose } from './Icon';
+import { HotkeyRecorder } from './HotkeyRecorder';
 
 interface SettingsModalProps {
-  settings: Settings;
+  settings: ClientSettings;
   appInfo: AppInfo | null;
   onClose: () => void;
-  onSave: (patch: Partial<Settings>) => void;
+  onSave: (patch: Partial<Settings>) => Promise<Settings>;
   onPickFolder: () => Promise<string | null>;
 }
 
@@ -33,7 +34,8 @@ const Toggle: FC<{ on: boolean; onChange: (value: boolean) => void }> = ({ on, o
 
 export const SettingsModal: FC<SettingsModalProps> = ({ settings, appInfo, onClose, onSave, onPickFolder }) => {
   const [form, setForm] = useState<Settings>(settings);
-  const [hotkey, setHotkey] = useState(settings.hotkey);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => setForm(settings), [settings]);
 
@@ -83,17 +85,11 @@ export const SettingsModal: FC<SettingsModalProps> = ({ settings, appInfo, onClo
             <Toggle on={form.autoCheckUpdates} onChange={(value) => update('autoCheckUpdates', value)} />
           </Row>
 
-          <Row label="快捷启动热键" hint="格式：Control+Alt+F">
-            <input
-              type="text"
-              value={hotkey}
-              spellCheck={false}
-              onChange={(event) => setHotkey(event.target.value)}
-              onBlur={() => {
-                const value = hotkey.trim();
-                if (value && value !== form.hotkey) update('hotkey', value);
-              }}
-            />
+          <Row label="快捷启动热键" hint={settings.activeHotkey ? '点击后按下组合键' : '当前热键未注册，请更换'}>
+            <HotkeyRecorder value={form.hotkey} onChange={value => {
+              setError('');
+              update('hotkey', value);
+            }} />
           </Row>
 
           <Row label="安装目录" hint={appInfo?.portable ? '便携版所在文件夹' : '安装时选择的根目录'}>
@@ -111,12 +107,13 @@ export const SettingsModal: FC<SettingsModalProps> = ({ settings, appInfo, onClo
           </Row>
 
           <Row label="关于" hint={`v${appInfo?.version ?? '1.0.0'}`}>
-            <span style={{ fontSize: 11.5, color: 'var(--text-faint)', lineHeight: 1.7 }}>
+            <span style={{ fontSize: 13, color: 'var(--text-faint)', lineHeight: 1.7 }}>
               非官方客户端。修改器版权归 FLiNG 所有，仅从 flingtrainer.com 下载。
             </span>
           </Row>
         </div>
 
+        {error ? <div className="inline-problem" role="alert">{error}</div> : null}
         <div className="modal__foot">
           <button type="button" className="btn btn--ghost" onClick={onClose}>
             取消
@@ -124,9 +121,17 @@ export const SettingsModal: FC<SettingsModalProps> = ({ settings, appInfo, onClo
           <button
             type="button"
             className="btn btn--primary"
-            onClick={() => {
-              onSave({ ...form, hotkey });
-              onClose();
+            disabled={saving}
+            onClick={async () => {
+              setSaving(true);
+              setError('');
+              try {
+                await onSave({ ...form, hotkey: form.hotkey.trim() });
+                onClose();
+              } catch (cause) {
+                setError((cause as Error).message);
+                setSaving(false);
+              }
             }}
           >
             保存设置

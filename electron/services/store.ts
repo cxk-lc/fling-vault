@@ -1,79 +1,64 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { dataDir } from './paths';
 
-/**
- * 极简原子 JSON 存储：先写临时文件再 rename，避免进程中断产生半截文件。
- */
-export class JsonStore<T> {
+/** 只发布已提交的快照。调用方拿到的对象可以安全地用作下一次写入的草稿。 */
+export class JsonStore<T extends object> {
   private readonly file: string;
-  private cache: T | null = null;
+  private cache: T | undefined;
   private readonly fallback: T;
+  private readonly validate: (value: T) => boolean;
 
-  constructor(fileName: string, fallback: T) {
-    mkdirSync(dataDir(), { recursive: true });
+  constructor(fileName: string, fallback: T, validate: (value: T) => boolean = () => true) {
     this.file = path.join(dataDir(), fileName);
     this.fallback = fallback;
+    this.validate = validate;
   }
 
-  get path(): string {
-    return this.file;
-  }
-
-  read(): T {
-    if (this.cache) return this.cache;
+  private parse(text: string): T {
+    let value: T;
     try {
-      if (existsSync(this.file)) {
-        this.cache = JSON.parse(readFileSync(this.file, 'utf-8')) as T;
-        return this.cache;
-      }
-    } catch (error) {
-      console.warn(`[store] 读取 ${path.basename(this.file)} 失败，使用默认值`, error);
+      value = JSON.parse(text) as T;
+    } catch {
+      throw new Error(`${path.basename(this.file)} 格式损坏，已保留原文件，请恢复备份后重试`);
     }
-    this.cache = JSON.parse(JSON.stringify(this.fallback)) as T;
-    return this.cache;
-  }
-
-  write(value: T): T {
-    this.cache = value;
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    try {
-      writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf-8');
-      renameSync(tmp, this.file);
-    } catch (error) {
-      console.error(`[store] 写入 ${path.basename(this.file)} 失败`, error);
+    if (!value || typeof value !== 'object' || !this.validate(value)) {
+      throw new Error(`${path.basename(this.file)} 内容异常，已保留原文件`);
     }
     return value;
   }
 
-  update(mutator: (draft: T) => void): T {
-    const draft = this.read();
-    mutator(draft);
-    return this.write(draft);
+  read(): T {
+    if (!this.cache) {
+      try {
+        this.cache = this.parse(readFileSync(this.file, 'utf8'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        this.cache = structuredClone(this.fallback);
+      }
+    }
+    return structuredClone(this.cache);
   }
 
-  size(): number {
+  write(value: T): T {
+    // 覆盖前检查旧文件，防止首次读取失败后以默认值覆盖用户资料。
+    if (!this.cache) this.read();
+    const serialized = JSON.stringify(value, null, 2);
+    const snapshot = this.parse(serialized);
+    const tmp = `${this.file}.${randomUUID()}.tmp`;
     try {
-      return existsSync(this.file) ? statSync(this.file).size : 0;
-    } catch {
-      return 0;
+      writeFileSync(tmp, serialized, { encoding: 'utf8', flag: 'wx' });
+      renameSync(tmp, this.file);
+    } catch (error) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch (cleanupError) {
+        console.warn('[store] 未能清理本次临时文件', cleanupError);
+      }
+      throw error;
     }
-  }
-
-  remove(): void {
-    this.cache = null;
-    try {
-      if (existsSync(this.file)) unlinkSync(this.file);
-    } catch {
-      /* ignore */
-    }
+    this.cache = snapshot;
+    return structuredClone(snapshot);
   }
 }

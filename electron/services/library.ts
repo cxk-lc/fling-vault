@@ -1,10 +1,12 @@
 import { app } from 'electron';
-import { existsSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { CatalogEntry, LibraryEntry, Settings } from '../shared/types';
+import { existsSync, statSync } from 'node:fs';
+import type { CatalogEntry, CheckResult, LibraryEntry, Settings, SyncResult } from '../shared/types';
 import { DEFAULT_HOTKEY } from '../shared/constants';
+import { isDownloading } from './downloadTasks';
+import { deleteRegisteredFile } from './managedFiles';
 import { JsonStore } from './store';
-import { defaultLibraryDir, ensureDir } from './paths';
+import { defaultLibraryDir, prepareDownloadDir } from './paths';
 import { fetchCatalog, fetchPostsByIds } from './site';
 
 interface LibraryFile {
@@ -16,42 +18,51 @@ interface CatalogFile {
   updatedAt: number;
 }
 
-// 惰性初始化：store 的落盘路径依赖 app.getPath('userData')，
-// 必须等 app.setName / ready 之后再取，避免在模块导入期固化。
-let settingsRef: JsonStore<Settings> | null = null;
-let libraryRef: JsonStore<LibraryFile> | null = null;
-let catalogRef: JsonStore<CatalogFile> | null = null;
+// 路径依赖 app.setName 和 app.ready，按需创建。读取设置不接触下载盘。
+let settingsRef: JsonStore<Settings> | undefined;
+let libraryRef: JsonStore<LibraryFile> | undefined;
+let catalogRef: JsonStore<CatalogFile> | undefined;
 
-const settingsStore = (): JsonStore<Settings> =>
-  (settingsRef ??= new JsonStore<Settings>('settings.json', {
-    downloadDir: '',
-    launchAsAdmin: true,
-    closeToTray: true,
-    hotkey: DEFAULT_HOTKEY,
-    autoCheckUpdates: true,
-    lastSyncAt: 0,
-  }));
+const defaultSettings = (): Settings => ({
+  downloadDir: defaultLibraryDir(),
+  launchAsAdmin: true,
+  closeToTray: true,
+  hotkey: DEFAULT_HOTKEY,
+  autoCheckUpdates: true,
+});
 
-const libraryStore = (): JsonStore<LibraryFile> =>
-  (libraryRef ??= new JsonStore<LibraryFile>('library.json', { items: [] }));
+const settingsStore = () =>
+  (settingsRef ??= new JsonStore<Settings>('settings.json', defaultSettings(), (value) =>
+    !Array.isArray(value) && Object.entries(defaultSettings()).every(([key, fallback]) =>
+      !(key in value) || typeof value[key as keyof Settings] === typeof fallback)));
 
-const catalogStore = (): JsonStore<CatalogFile> =>
-  (catalogRef ??= new JsonStore<CatalogFile>('catalog.json', { entries: [], updatedAt: 0 }));
+const libraryStore = () =>
+  (libraryRef ??= new JsonStore<LibraryFile>('library.json', { items: [] }, (file) =>
+    Array.isArray(file.items) && file.items.every(item => Number.isSafeInteger(item?.id) &&
+      typeof item.filePath === 'string' && Array.isArray(item.tags) && Array.isArray(item.optionKeys))));
+
+const catalogStore = () =>
+  (catalogRef ??= new JsonStore<CatalogFile>('catalog.json', { entries: [], updatedAt: 0 },
+    (file) => Array.isArray(file.entries) && Number.isFinite(file.updatedAt)));
 
 export function getSettings(): Settings {
-  const store = settingsStore();
-  const settings = store.read();
-  if (!settings.downloadDir) {
+  const settings = { ...defaultSettings(), ...settingsStore().read() };
+  if (!settings.hotkeyExplicit && settings.hotkey === 'Control+Alt+F') settings.hotkey = DEFAULT_HOTKEY;
+  if (!settings.downloadDir || (!settings.downloadDirExplicit &&
+      path.relative(path.join(app.getPath('userData'), 'library'), settings.downloadDir) === '')) {
     settings.downloadDir = defaultLibraryDir();
-    store.write(settings);
   }
-  ensureDir(settings.downloadDir);
   return settings;
 }
 
 export function setSettings(patch: Partial<Settings>): Settings {
-  const next = { ...getSettings(), ...patch };
-  if (next.downloadDir) ensureDir(next.downloadDir);
+  const current = getSettings();
+  const next = { ...current, ...patch };
+  if (next.hotkey !== current.hotkey) next.hotkeyExplicit = true;
+  if (next.downloadDir !== current.downloadDir) {
+    prepareDownloadDir(next.downloadDir);
+    next.downloadDirExplicit = true;
+  }
   return settingsStore().write(next);
 }
 
@@ -82,60 +93,55 @@ export function patchEntry(id: number, patch: Partial<LibraryEntry>): LibraryEnt
 }
 
 export function removeEntry(id: number): boolean {
+  if (isDownloading(id)) throw new Error('该修改器正在下载或安装，请稍后再删除');
   const file = libraryStore().read();
   const target = file.items.find((item) => item.id === id);
   if (!target) return false;
-  file.items = file.items.filter((item) => item.id !== id);
-  libraryStore().write(file);
-  try {
-    if (existsSync(target.filePath)) {
-      rmSync(target.filePath, { force: true });
-    }
-    const parent = path.dirname(target.filePath);
-    const root = getSettings().downloadDir;
-    if (parent.startsWith(root) && parent !== root && existsSync(parent)) {
-      rmSync(parent, { recursive: true, force: true });
-    }
-  } catch (error) {
-    console.warn('[library] 删除文件失败', error);
-  }
+  deleteRegisteredFile(
+    target,
+    () => libraryStore().write({ items: file.items.filter((item) => item.id !== id) }),
+    () => libraryStore().write(file),
+  );
   return true;
 }
 
-export function getCatalog(): { entries: CatalogEntry[]; updatedAt: number } {
+export function getCatalog(): CatalogFile {
   return catalogStore().read();
 }
 
-export async function syncCatalog(onProgress?: (done: number, total: number) => void) {
+export async function syncCatalog(onProgress?: (done: number, total: number) => void): Promise<SyncResult> {
   const result = await fetchCatalog(onProgress);
   const updatedAt = Date.now();
+  // 目录与同步时间只在同一个文件内提交，保留上一份完整快照直到本次成功。
   catalogStore().write({ entries: result.entries, updatedAt });
-  setSettings({ lastSyncAt: updatedAt });
   return { total: result.total, fetched: result.entries.length, updatedAt };
 }
 
-export async function checkUpdates(): Promise<{ checked: number; updates: number }> {
-  const items = getLibrary();
-  if (items.length === 0) return { checked: 0, updates: 0 };
-  const remote = await fetchPostsByIds(items.map((item) => item.id));
+export async function checkUpdates(): Promise<CheckResult> {
+  const requested = new Map(getLibrary().map((item) => [item.id, item.installationId]));
+  const result = { checked: 0, updates: 0, unchecked: requested.size };
+  if (!requested.size) return result;
+  const remote = await fetchPostsByIds([...requested.keys()]);
   const byId = new Map(remote.map((entry) => [entry.id, entry]));
-  let updates = 0;
   const now = Date.now();
+  // 网络返回后重读库，保留等待期间的收藏、删除或重装操作。
   const file = libraryStore().read();
   for (const item of file.items) {
+    if (!requested.has(item.id) || requested.get(item.id) !== item.installationId) continue;
     const latest = byId.get(item.id);
     if (!latest) continue;
+    result.checked++;
+    result.unchecked--;
     const changed = latest.lastUpdated !== item.lastUpdated || latest.postModified !== item.postModified;
-    item.updateAvailable = changed;
+    // 1.0.1 可能已把远端帖子时间提前写入本地。保留它尚未安装的更新标记。
+    const legacyPending = !item.installationId && item.updateAvailable;
+    item.updateAvailable = changed || Boolean(legacyPending);
     item.updateCheckedAt = now;
-    item.optionCount = latest.optionCount || item.optionCount;
-    item.gameVersion = latest.gameVersion || item.gameVersion;
-    item.cover = latest.cover ?? item.cover;
-    item.postModified = latest.postModified;
-    if (changed) updates += 1;
+    item.updateCandidate = item.updateAvailable ? latest : undefined;
+    if (item.updateAvailable) result.updates++;
   }
-  libraryStore().write(file);
-  return { checked: file.items.length, updates };
+  if (result.checked) libraryStore().write(file);
+  return result;
 }
 
 export function appStats() {
