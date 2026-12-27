@@ -1,5 +1,7 @@
 # 自测报告 · FLiNG Vault 1.0.1
 
+> 以下为历史记录。当前脚本及复测结果见 [1.0.2 回归验收](review-regression.md)。
+
 日期：2026-11-02 · 环境：Windows 11 (10.0.26100) · Node 22.22.2 · Electron 33.4.11
 
 ## 1. 测试命令与结果
@@ -27,7 +29,7 @@ $ npm run smoke -- "Phantom Blade Zero"
 [smoke] download-state: preparing
 [smoke] download-state: installing
 [smoke] download-state: done
-[smoke] installed: {"path":"C:\\Users\\73151\\AppData\\Roaming\\FLiNG Vault\\library\\phantom-blade-zero-trainer\\Phantom.Blade.Zero.v1.0.Plus.36.Trainer-FLiNG.exe","size":1781760,"version":"v1.0 Plus 36","options":36}
+[smoke] installed: {"path":"%APPDATA%\\FLiNG Vault\\library\\phantom-blade-zero-trainer\\Phantom.Blade.Zero.v1.0.Plus.36.Trainer-FLiNG.exe","size":1781760,"version":"v1.0 Plus 36","options":36}
 [smoke] elevation-required: exe 带 requireAdministrator 清单，正式启动将走 Start-Process -Verb RunAs
 [smoke] updates: {"checked":1,"updates":0}
 [smoke] stats: {"installed":1,"updates":0,"catalogTotal":766,"diskUsage":1781760,"lastSyncAt":1793634215583}
